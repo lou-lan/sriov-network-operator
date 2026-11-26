@@ -1,0 +1,92 @@
+name: "Build offline image"
+
+# Builds the operator image for amd64 and arm64 and attaches each one to the
+# workflow run as a tar file that can be loaded on an air-gapped node with
+# `ctr -n k8s.io images import <file>` or `docker load -i <file>`.
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - v*
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Image repository stored in the tar (default: ghcr.io/<owner>/<repo>)"
+        required: false
+        type: string
+      tag:
+        description: "Image tag stored in the tar (default: output of git describe)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: operator (linux/${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # each architecture is built on a native runner, no emulation is involved
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v7
+        with:
+          # full history and tags are needed by git describe
+          fetch-depth: 0
+
+      - name: Resolve image reference
+        env:
+          INPUT_IMAGE: ${{ inputs.image }}
+          INPUT_TAG: ${{ inputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          image="${INPUT_IMAGE:-ghcr.io/${GITHUB_REPOSITORY}}"
+          image="${image,,}"
+          tag="${INPUT_TAG:-$(git describe --tags --always --abbrev=8)}"
+          echo "IMAGE_REF=${image}:${tag}" >> "$GITHUB_ENV"
+          echo "TAR_FILE=${image##*/}-${tag}-linux-${ARCH}.tar" >> "$GITHUB_ENV"
+
+      - name: Build image
+        # without the provenance attestation the image is a plain single-platform manifest,
+        # which every container runtime can import
+        run: docker build --platform "linux/${{ matrix.arch }}" --provenance=false --file Dockerfile --tag "$IMAGE_REF" .
+
+      - name: Check image architecture
+        run: |
+          actual="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE_REF")"
+          echo "built ${IMAGE_REF} for ${actual}"
+          test "$actual" = "linux/${{ matrix.arch }}"
+
+      - name: Save image to tar
+        run: |
+          docker save --output "$TAR_FILE" "$IMAGE_REF"
+          {
+            echo "### ${TAR_FILE}"
+            echo ""
+            echo "- image: \`${IMAGE_REF}\`"
+            echo "- platform: \`linux/${{ matrix.arch }}\`"
+            echo "- size: $(du -h "$TAR_FILE" | cut -f1)"
+            echo "- sha256: \`$(sha256sum "$TAR_FILE" | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload tar
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.TAR_FILE }}
+          # keep the tar as a plain file instead of wrapping it into a zip
+          archive: false
+          if-no-files-found: error
