@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 
@@ -30,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	controllerruntime "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sriovnetworkv1 "github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1"
 	"github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/vars"
@@ -64,8 +66,8 @@ func TestNodeSelectorMerge(t *testing.T) {
 					MatchExpressions: []corev1.NodeSelectorRequirement{
 						{
 							Operator: corev1.NodeSelectorOpIn,
-							Key:      "foo",
-							Values:   []string{"bar"},
+							Key:      "bb",
+							Values:   []string{"cc"},
 						},
 					},
 				},
@@ -73,8 +75,8 @@ func TestNodeSelectorMerge(t *testing.T) {
 					MatchExpressions: []corev1.NodeSelectorRequirement{
 						{
 							Operator: corev1.NodeSelectorOpIn,
-							Key:      "bb",
-							Values:   []string{"cc"},
+							Key:      "foo",
+							Values:   []string{"bar"},
 						},
 					},
 				},
@@ -106,20 +108,6 @@ func TestNodeSelectorMerge(t *testing.T) {
 					MatchExpressions: []corev1.NodeSelectorRequirement{
 						{
 							Operator: corev1.NodeSelectorOpIn,
-							Key:      "foo",
-							Values:   []string{"bar"},
-						},
-						{
-							Operator: corev1.NodeSelectorOpIn,
-							Key:      "foo1",
-							Values:   []string{"bar1"},
-						},
-					},
-				},
-				{
-					MatchExpressions: []corev1.NodeSelectorRequirement{
-						{
-							Operator: corev1.NodeSelectorOpIn,
 							Key:      "bb",
 							Values:   []string{"cc"},
 						},
@@ -132,6 +120,20 @@ func TestNodeSelectorMerge(t *testing.T) {
 							Operator: corev1.NodeSelectorOpIn,
 							Key:      "bb2",
 							Values:   []string{"cc2"},
+						},
+					},
+				},
+				{
+					MatchExpressions: []corev1.NodeSelectorRequirement{
+						{
+							Operator: corev1.NodeSelectorOpIn,
+							Key:      "foo",
+							Values:   []string{"bar"},
+						},
+						{
+							Operator: corev1.NodeSelectorOpIn,
+							Key:      "foo1",
+							Values:   []string{"bar1"},
 						},
 					},
 				},
@@ -148,6 +150,50 @@ func TestNodeSelectorMerge(t *testing.T) {
 			},
 			expected: []corev1.NodeSelectorTerm{},
 		},
+		{
+			tname: "testsharedselectors",
+			policies: []sriovnetworkv1.SriovNetworkNodePolicy{
+				policyWithNodeSelector(map[string]string{"sriov-rdma": "pro6000"}),
+				policyWithNodeSelector(map[string]string{"sriov-rdma": "enabled"}),
+				policyWithNodeSelector(map[string]string{"sriov-rdma": "enabled", "zone": "a"}),
+				policyWithNodeSelector(map[string]string{"sriov-rdma": "pro6000"}),
+				policyWithNodeSelector(map[string]string{"sriov-rdma": "enabled"}),
+			},
+			expected: []corev1.NodeSelectorTerm{
+				{
+					MatchExpressions: []corev1.NodeSelectorRequirement{
+						{
+							Operator: corev1.NodeSelectorOpIn,
+							Key:      "sriov-rdma",
+							Values:   []string{"enabled"},
+						},
+					},
+				},
+				{
+					MatchExpressions: []corev1.NodeSelectorRequirement{
+						{
+							Operator: corev1.NodeSelectorOpIn,
+							Key:      "sriov-rdma",
+							Values:   []string{"enabled"},
+						},
+						{
+							Operator: corev1.NodeSelectorOpIn,
+							Key:      "zone",
+							Values:   []string{"a"},
+						},
+					},
+				},
+				{
+					MatchExpressions: []corev1.NodeSelectorRequirement{
+						{
+							Operator: corev1.NodeSelectorOpIn,
+							Key:      "sriov-rdma",
+							Values:   []string{"pro6000"},
+						},
+					},
+				},
+			},
+		},
 	}
 
 	for _, tc := range table {
@@ -156,7 +202,20 @@ func TestNodeSelectorMerge(t *testing.T) {
 			if !cmp.Equal(selectors, tc.expected) {
 				t.Error(tc.tname, "Selectors not as expected", cmp.Diff(selectors, tc.expected))
 			}
+
+			reversed := slices.Clone(tc.policies)
+			slices.Reverse(reversed)
+			selectors = nodeSelectorTermsForPolicyList(reversed)
+			if !cmp.Equal(selectors, tc.expected) {
+				t.Error(tc.tname, "Selectors depend on the policy order", cmp.Diff(selectors, tc.expected))
+			}
 		})
+	}
+}
+
+func policyWithNodeSelector(selector map[string]string) sriovnetworkv1.SriovNetworkNodePolicy {
+	return sriovnetworkv1.SriovNetworkNodePolicy{
+		Spec: sriovnetworkv1.SriovNetworkNodePolicySpec{NodeSelector: selector},
 	}
 }
 
@@ -325,6 +384,45 @@ var _ = Describe("Helper Validation", Ordered, func() {
 			Expect(len(in.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms)).To(Equal(1))
 			Expect(len(in.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchExpressions)).To(Equal(1))
 			Expect(in.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchExpressions[0].Key).To(Equal("test1"))
+		})
+		It("should not update the daemon when the policies are listed in a different order", func() {
+			policies := []sriovnetworkv1.SriovNetworkNodePolicy{
+				policyWithNodeSelector(map[string]string{"sriov-rdma": "enabled"}),
+				policyWithNodeSelector(map[string]string{"sriov-rdma": "enabled"}),
+				policyWithNodeSelector(map[string]string{"sriov-rdma": "pro6000"}),
+			}
+			desired := in.DeepCopy()
+
+			err := syncDaemonSet(ctx, k8sClient, vars.Scheme, dc, &sriovnetworkv1.SriovNetworkNodePolicyList{Items: policies}, in)
+			Expect(err).ToNot(HaveOccurred())
+			generation := in.Generation
+
+			slices.Reverse(policies)
+			err = syncDaemonSet(ctx, k8sClient, vars.Scheme, dc, &sriovnetworkv1.SriovNetworkNodePolicyList{Items: policies}, desired)
+			Expect(err).ToNot(HaveOccurred())
+
+			ds := &appsv1.DaemonSet{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(in), ds)).To(Succeed())
+			Expect(ds.Generation).To(Equal(generation))
+		})
+		It("should remove the affinity of a node selector that is not used anymore", func() {
+			policies := []sriovnetworkv1.SriovNetworkNodePolicy{
+				policyWithNodeSelector(map[string]string{"sriov-rdma": "enabled"}),
+				policyWithNodeSelector(map[string]string{"sriov-rdma": "pro6000"}),
+			}
+			desired := in.DeepCopy()
+
+			err := syncDaemonSet(ctx, k8sClient, vars.Scheme, dc, &sriovnetworkv1.SriovNetworkNodePolicyList{Items: policies}, in)
+			Expect(err).ToNot(HaveOccurred())
+
+			err = syncDaemonSet(ctx, k8sClient, vars.Scheme, dc, &sriovnetworkv1.SriovNetworkNodePolicyList{Items: policies[:1]}, desired)
+			Expect(err).ToNot(HaveOccurred())
+
+			ds := &appsv1.DaemonSet{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(in), ds)).To(Succeed())
+			terms := ds.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+			Expect(terms).To(HaveLen(1))
+			Expect(terms[0].MatchExpressions[0].Values).To(Equal([]string{"enabled"}))
 		})
 	})
 })

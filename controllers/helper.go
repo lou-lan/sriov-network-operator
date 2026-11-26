@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -311,7 +312,34 @@ func nodeSelectorTermsForPolicyList(policies []sriovnetworkv1.SriovNetworkNodePo
 		terms = append(terms, nodeSelector)
 	}
 
-	return terms
+	// Each caller lists the policies in a different order (the informer cache returns
+	// them in a random one) and several policies usually share the same node selector.
+	// Sort and de-duplicate the terms so that the same set of policies always renders
+	// the same affinity, otherwise the daemon is rolled out again on every reconcile.
+	slices.SortFunc(terms, compareNodeSelectorTerms)
+	return slices.CompactFunc(terms, func(a, b corev1.NodeSelectorTerm) bool {
+		return compareNodeSelectorTerms(a, b) == 0
+	})
+}
+
+// compareNodeSelectorTerms orders terms by their match expressions,
+// which are expected to be already sorted by key.
+func compareNodeSelectorTerms(a, b corev1.NodeSelectorTerm) int {
+	return slices.CompareFunc(a.MatchExpressions, b.MatchExpressions, func(x, y corev1.NodeSelectorRequirement) int {
+		if c := strings.Compare(x.Key, y.Key); c != 0 {
+			return c
+		}
+		return slices.Compare(x.Values, y.Values)
+	})
+}
+
+func requiredNodeSelectorTerms(ds *appsv1.DaemonSet) []corev1.NodeSelectorTerm {
+	affinity := ds.Spec.Template.Spec.Affinity
+	if affinity == nil || affinity.NodeAffinity == nil ||
+		affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return nil
+	}
+	return affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
 }
 
 // renderDsForCR returns a busybox pod with the same name/namespace as the cr
@@ -364,7 +392,10 @@ func syncDaemonSet(ctx context.Context, client k8sclient.Client, scheme *runtime
 		// we need to update the obj's owner reference.
 
 		if equality.Semantic.DeepEqual(in.OwnerReferences, ds.OwnerReferences) &&
-			equality.Semantic.DeepDerivative(in.Spec, ds.Spec) {
+			equality.Semantic.DeepDerivative(in.Spec, ds.Spec) &&
+			// DeepDerivative skips unset fields and only compares the leading items of a slice,
+			// so it does not notice node selector terms that have to be removed.
+			equality.Semantic.DeepEqual(requiredNodeSelectorTerms(in), requiredNodeSelectorTerms(ds)) {
 			logger.V(1).Info("Daemonset spec did not change, not updating")
 			return nil
 		}
