@@ -1,8 +1,9 @@
 name: "Build offline image"
 
-# Builds the operator image for amd64 and arm64 and attaches each one to the
-# workflow run as a tar file that can be loaded on an air-gapped node with
-# `ctr -n k8s.io images import <file>` or `docker load -i <file>`.
+# Builds the operator and the config daemon images for amd64 and arm64 and
+# attaches each one to the workflow run as a tar file that can be loaded on an
+# air-gapped node with `ctr -n k8s.io images import <file>` or
+# `docker load -i <file>`.
 
 on:
   push:
@@ -13,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: "Image repository stored in the tar (default: ghcr.io/<owner>/<repo>)"
+        description: "Operator image repository stored in the tar (default: ghcr.io/<owner>/<repo>), the config daemon image appends -config-daemon to it"
         required: false
         type: string
       tag:
@@ -30,17 +31,26 @@ concurrency:
 
 jobs:
   build:
-    name: operator (linux/${{ matrix.arch }})
+    name: ${{ matrix.component.name }} (linux/${{ matrix.platform.arch }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # each architecture is built on a native runner, no emulation is involved
+        # the image names follow the Makefile: the config daemon image is the
+        # operator image with a -config-daemon suffix
+        component:
+          - name: operator
+            dockerfile: Dockerfile
+            suffix: ""
+          - name: config-daemon
+            dockerfile: Dockerfile.sriov-network-config-daemon
+            suffix: -config-daemon
+        # each architecture is built on a native runner, no emulation is involved
+        platform:
           - arch: amd64
             runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.platform.runner }}
     steps:
       - name: Check out the repo
         uses: actions/checkout@v7
@@ -52,10 +62,11 @@ jobs:
         env:
           INPUT_IMAGE: ${{ inputs.image }}
           INPUT_TAG: ${{ inputs.tag }}
-          ARCH: ${{ matrix.arch }}
+          IMAGE_SUFFIX: ${{ matrix.component.suffix }}
+          ARCH: ${{ matrix.platform.arch }}
         run: |
           image="${INPUT_IMAGE:-ghcr.io/${GITHUB_REPOSITORY}}"
-          image="${image,,}"
+          image="${image,,}${IMAGE_SUFFIX}"
           tag="${INPUT_TAG:-$(git describe --tags --always --abbrev=8)}"
           echo "IMAGE_REF=${image}:${tag}" >> "$GITHUB_ENV"
           echo "TAR_FILE=${image##*/}-${tag}-linux-${ARCH}.tar" >> "$GITHUB_ENV"
@@ -63,13 +74,13 @@ jobs:
       - name: Build image
         # without the provenance attestation the image is a plain single-platform manifest,
         # which every container runtime can import
-        run: docker build --platform "linux/${{ matrix.arch }}" --provenance=false --file Dockerfile --tag "$IMAGE_REF" .
+        run: docker build --platform "linux/${{ matrix.platform.arch }}" --provenance=false --file "${{ matrix.component.dockerfile }}" --tag "$IMAGE_REF" .
 
       - name: Check image architecture
         run: |
           actual="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE_REF")"
           echo "built ${IMAGE_REF} for ${actual}"
-          test "$actual" = "linux/${{ matrix.arch }}"
+          test "$actual" = "linux/${{ matrix.platform.arch }}"
 
       - name: Save image to tar
         run: |
@@ -78,7 +89,7 @@ jobs:
             echo "### ${TAR_FILE}"
             echo ""
             echo "- image: \`${IMAGE_REF}\`"
-            echo "- platform: \`linux/${{ matrix.arch }}\`"
+            echo "- platform: \`linux/${{ matrix.platform.arch }}\`"
             echo "- size: $(du -h "$TAR_FILE" | cut -f1)"
             echo "- sha256: \`$(sha256sum "$TAR_FILE" | cut -d' ' -f1)\`"
           } >> "$GITHUB_STEP_SUMMARY"
