@@ -194,9 +194,18 @@ func (s *sriov) SetVfAdminMac(vfAddr string, pfLink, vfLink netlink.Link) error 
 		return err
 	}
 
-	if err := s.netlinkLib.LinkSetVfHardwareAddr(pfLink, vfID, vfLink.Attrs().HardwareAddr); err != nil {
+	pfName := pfLink.Attrs().Name
+	vfMAC := vfLink.Attrs().HardwareAddr
+
+	log.Log.Info("VF admin MAC diagnostic",
+		"pf", pfName, "vfPCI", vfAddr, "vfID", vfID, "vfMACBeforeSet", vfMAC.String())
+
+	if err := s.netlinkLib.LinkSetVfHardwareAddr(pfLink, vfID, vfMAC); err != nil {
 		return err
 	}
+
+	log.Log.Info("VF admin MAC configured",
+		"pf", pfName, "vfPCI", vfAddr, "vfID", vfID, "vfMAC", vfMAC.String())
 
 	return nil
 }
